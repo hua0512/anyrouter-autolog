@@ -277,6 +277,17 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+def build_sign_in_paths(provider_config) -> list[str]:
+	"""签到接口路径候选：优先配置路径，兼容旧版 /api/user/sign_in 与新版 /api/user/checkin。"""
+	paths: list[str] = []
+	if provider_config.sign_in_path:
+		paths.append(provider_config.sign_in_path)
+	for path in ('/api/user/checkin', '/api/user/sign_in'):
+		if path not in paths:
+			paths.append(path)
+	return paths
+
+
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
@@ -284,10 +295,19 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
-	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+	paths = build_sign_in_paths(provider_config)
+	response = None
+	for path in paths:
+		sign_in_url = f'{provider_config.domain}{path}'
+		response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+		print(f'[RESPONSE] {account_name}: {path} -> HTTP {response.status_code}')
+		if response.status_code not in (404, 405):
+			break
+		print(f'[INFO] {account_name}: {path} not available, trying next check-in endpoint')
 
-	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
+	if response is None:
+		print(f'[FAILED] {account_name}: No check-in endpoint configured')
+		return False
 
 	if response.status_code == 200:
 		try:
@@ -362,8 +382,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
-	all_cookies = None
+	# 邮箱密码优先，其次系统访问令牌，最后 session cookies
+	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
@@ -383,6 +403,15 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
 			return False, None, None
+	elif account.has_access_token():
+		print(f'[INFO] {account_name}: Using access token (Authorization: Bearer)...')
+		all_cookies = {}
+		if provider_config.needs_waf_cookies():
+			waf_cookies = await prepare_cookies(account_name, provider_config, {})
+			if not waf_cookies:
+				return False, None, None
+			all_cookies = waf_cookies
+		auth_method = 'access token'
 	else:
 		user_cookies = parse_cookies(account.cookies)
 		if not user_cookies:
@@ -391,7 +420,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None:
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -403,7 +432,29 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
+		access_token=account.access_token,
 	)
+
+
+def build_request_headers(provider_config, api_user: str | None, access_token: str | None = None) -> dict:
+	"""构建签到请求头，支持 session cookies 与系统访问令牌两种认证。"""
+	headers = {
+		'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+		'Accept': 'application/json, text/plain, */*',
+		'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+		'Accept-Encoding': 'gzip, deflate, br, zstd',
+		'Referer': provider_config.domain,
+		'Origin': provider_config.domain,
+		'Connection': 'keep-alive',
+		'Sec-Fetch-Dest': 'empty',
+		'Sec-Fetch-Mode': 'cors',
+		'Sec-Fetch-Site': 'same-origin',
+	}
+	if api_user:
+		headers[provider_config.api_user_key] = api_user
+	if access_token:
+		headers['Authorization'] = f'Bearer {access_token}'
+	return headers
 
 
 def run_check_in_requests(
@@ -414,6 +465,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
+	access_token: str | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -431,22 +483,8 @@ def run_check_in_requests(
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
 
-			headers = {
-				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
-				'Accept': 'application/json, text/plain, */*',
-				'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-				'Accept-Encoding': 'gzip, deflate, br, zstd',
-				'Referer': provider_config.domain,
-				'Origin': provider_config.domain,
-				'Connection': 'keep-alive',
-				'Sec-Fetch-Dest': 'empty',
-				'Sec-Fetch-Mode': 'cors',
-				'Sec-Fetch-Site': 'same-origin',
-			}
-
 			api_user = api_user_override or account.api_user
-			if api_user:
-				headers[provider_config.api_user_key] = api_user
+			headers = build_request_headers(provider_config, api_user, access_token)
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
