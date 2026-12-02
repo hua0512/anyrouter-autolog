@@ -81,8 +81,10 @@
 **字段说明**：
 
 - `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
+- `access_token`：New API 系统访问令牌（个人设置 → 安全设置 → 系统访问令牌），通过 `Authorization: Bearer` 调用接口。长期有效，直到主动重置，**不需要再更新 cookies**；设置后 `cookies` 与 `api_user` 均可省略
 - `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码或 `access_token` 登录可省略
+- 认证优先级：`email`+`password` > `access_token` > `cookies`
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -179,6 +181,23 @@
   }
 ]
 ```
+
+### 系统访问令牌配置（推荐，无需更新 cookies）
+
+登录 anyrouter.top → 个人设置 → 安全设置 → 系统访问令牌，生成后填入 `access_token`：
+
+```json
+[
+  {
+    "name": "AnyRouter 主账号",
+    "access_token": "你的系统访问令牌"
+  }
+]
+```
+
+脚本会自动带上 `Authorization: Bearer <access_token>`；如果平台要求，也可以额外填 `api_user`（会作为 `new-api-user` 请求头）。令牌长期有效，只有主动重置才会失效。
+
+> 注意：不是 `sk-` 开头的 API Key。`sk-` 只能调 `/v1/*` 模型接口，不能调 `/api/user/*` 签到接口。
 
 ## 自定义 Provider 配置（可选）
 
